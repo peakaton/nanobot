@@ -469,3 +469,40 @@ async def test_goal_builtin_assembly_registration_and_plugin_precedence(tmp_path
                     assert isinstance(loop.tools.get("create_goal"), CreateGoalTool)
             finally:
                 await loop.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["retry_blocked", "replace_active", "complete_active"])
+async def test_goal_save_keeps_a_cancel_committed_after_the_tool_read_the_goal(
+    tmp_path, monkeypatch, call,
+):
+    async with _open_sm(tmp_path, call) as (sm, _case_dir):
+        create, update, ctx = _tools(sm)
+        await _execute(create, ctx, objective="Finish the task")
+        if call == "retry_blocked":
+            await _execute(update, ctx, action="block", recap="Waiting for access")
+        tool, args = {
+            "retry_blocked": (create, {"objective": "Finish the task"}),
+            "replace_active": (update, {"action": "replace", "objective": "Something else"}),
+            "complete_active": (update, {"action": "complete"}),
+        }[call]
+        read_session = tool._session
+
+        async def cancel_after_read():
+            session = await read_session()
+            await sm.state.update_metadata(session.key, {
+                GOAL_STATE_KEY: {**session.metadata[GOAL_STATE_KEY], "status": "cancelled"},
+            })
+            return session
+
+        monkeypatch.setattr(tool, "_session", cancel_after_read)
+        bound = await _bound_context(sm, ctx)
+        with request_context(bound), goal_mutation_permission(True):
+            result = await tool.execute(**args)
+            assert goal_mutation_allowed() is False
+
+        assert result.is_error
+        assert "goal changed" in result
+        goal = (await sm.state.read_header("websocket:c1")).metadata[GOAL_STATE_KEY]
+        assert goal["status"] == "cancelled"
+        assert goal["objective"] == "Finish the task"

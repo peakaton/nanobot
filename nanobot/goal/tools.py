@@ -39,6 +39,10 @@ _REPLACE_UNAVAILABLE_ERROR = (
     "Error: replacing the goal is unavailable for this turn. Ask the user to submit the "
     "replacement objective as `/goal <task>`."
 )
+_GOAL_CHANGED_ERROR = (
+    "Error: the goal changed while this call was running, so nothing was saved. "
+    "If the user cancelled it, do not continue working on it."
+)
 
 
 def _iso_now() -> str:
@@ -76,24 +80,34 @@ class _GoalToolsMixin:
         blob: dict[str, Any],
         *,
         revoke_permission: bool = False,
-    ) -> None:
+    ) -> bool:
+        """Save *blob* unless the goal changed since *sess* was read (e.g. /cancel_goal)."""
+        seen = read_goal_state(sess.metadata)
         saved = False
 
         async def save_and_publish() -> None:
             nonlocal saved
-            def change(metadata: dict[str, Any]) -> None:
+            def change(metadata: dict[str, Any]) -> bool:
+                if read_goal_state(metadata) != seen:
+                    return False
                 metadata[GOAL_STATE_KEY] = deepcopy(blob)
-            _, sess.metadata = await self._sessions.state.mutate_metadata(
+                return True
+
+            saved, sess.metadata = await self._sessions.state.mutate_metadata(
                 sess.key, change, expected_generation=sess.generation,
             )
-            saved = True
-            await self._publish_goal_state_changed(sess.metadata)
+            if saved:
+                await self._publish_goal_state_changed(sess.metadata)
 
         try:
             await shield_and_drain(save_and_publish())
         finally:
             if revoke_permission and saved:
                 revoke_goal_mutation_permission()
+        if not saved:
+            # Otherwise a retry in this turn could bring a cancelled goal back.
+            revoke_goal_mutation_permission()
+        return saved
 
     async def _publish_goal_state_changed(self, metadata: dict[str, Any]) -> None:
         bus = self._bus
@@ -221,7 +235,8 @@ class CreateGoalTool(Tool, _GoalToolsMixin):
             "ui_summary": summary,
             "started_at": _iso_now(),
         }
-        await self._save_goal_state(sess, blob)
+        if not await self._save_goal_state(sess, blob):
+            return ToolResult.error(_GOAL_CHANGED_ERROR)
         extra = f"\nSummary line: {summary}" if summary else ""
         return (
             "Goal recorded. Keep working toward the objective using ordinary tools. "
@@ -320,7 +335,8 @@ class UpdateGoalTool(Tool, _GoalToolsMixin):
                 "previous_objective": str(prior.get("objective") or ""),
                 "recap": (recap or "").strip(),
             }
-            await self._save_goal_state(sess, blob)
+            if not await self._save_goal_state(sess, blob):
+                return ToolResult.error(_GOAL_CHANGED_ERROR)
             extra = f"\nSummary line: {summary}" if summary else ""
             return "Goal replaced. Continue toward the new objective using ordinary tools." + extra
 
@@ -334,7 +350,8 @@ class UpdateGoalTool(Tool, _GoalToolsMixin):
         }
         if normalized == "complete":
             blob["completed_at"] = ended
-        await self._save_goal_state(sess, blob, revoke_permission=True)
+        if not await self._save_goal_state(sess, blob, revoke_permission=True):
+            return ToolResult.error(_GOAL_CHANGED_ERROR)
 
         tail = (recap or "").strip()
         label = {"complete": "complete", "block": "blocked"}[normalized]
