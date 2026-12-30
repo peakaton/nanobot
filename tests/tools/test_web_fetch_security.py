@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import socket
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 from urllib.request import getproxies_environment
 
@@ -499,19 +500,14 @@ class _RecordingJinaClient:
     async def __aexit__(self, *args):
         return False
 
-    async def get(self, url, **kwargs):
+    @asynccontextmanager
+    async def stream(self, method, url, **kwargs):
         _RecordingJinaClient.requested.append(url)
-
-        class _Response:
-            status_code = 200
-
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                return {"data": {"title": "T", "content": "body", "url": url}}
-
-        return _Response()
+        yield httpx.Response(
+            200,
+            json={"data": {"title": "T", "content": "body", "url": url}},
+            request=httpx.Request(method, url),
+        )
 
 
 @pytest.fixture
@@ -635,7 +631,17 @@ async def test_execute_keeps_unverified_or_credentialed_urls_local(monkeypatch, 
     async def unexpected_jina(*args, **kwargs):
         pytest.fail("No HTTP request to Jina is allowed for this chain")
 
+    real_stream = httpx.AsyncClient.stream
+
+    @asynccontextmanager
+    async def guarded_stream(self, method, url, *args, **kwargs):
+        if str(url).startswith("https://r.jina.ai/"):
+            pytest.fail("No HTTP request to Jina is allowed for this chain")
+        async with real_stream(self, method, url, *args, **kwargs) as response:
+            yield response
+
     monkeypatch.setattr(httpx.AsyncClient, "get", unexpected_jina)
+    monkeypatch.setattr(httpx.AsyncClient, "stream", guarded_stream)
     monkeypatch.setattr(tool, "_extract_readable_html", lambda html, mode: "ok")
     monkeypatch.setattr(web_module, "PinnedDNSAsyncTransport", lambda: httpx.MockTransport(handler))
     monkeypatch.setattr("nanobot.security.network.getproxies", lambda: {})
@@ -733,3 +739,130 @@ async def test_web_fetch_accepts_json_integer_character_limit(monkeypatch):
     assert data["text"].partition("\n\n")[2] == "x" * 100
     assert data["truncated"] is True
     assert type(arguments["maxChars"]) is float
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_rejects_oversized_declared_content_length_before_reading(monkeypatch):
+    chunks_read = 0
+
+    class CountingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_read
+            chunks_read += 1
+            yield b"x" * 1024
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain", "content-length": "500"},
+            stream=CountingStream(),
+        )
+
+    tool = WebFetchTool(
+        config=WebFetchConfig(use_jina_reader=False),
+        max_response_bytes=100,
+    )
+    monkeypatch.setattr(web_module, "PinnedDNSAsyncTransport", lambda: httpx.MockTransport(handler))
+    with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve_public):
+        result = await tool.execute(url="https://example.com/large", max_chars=50)
+
+    assert is_tool_error_result(result)
+    data = json.loads(result)
+    assert "exceeds limit" in data["error"].lower() or "too large" in data["error"].lower()
+    assert chunks_read == 0
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_aborts_unbounded_chunked_stream_at_byte_limit(monkeypatch):
+    chunks_yielded = 0
+
+    class UnboundedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"a" * 40
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            stream=UnboundedStream(),
+        )
+
+    tool = WebFetchTool(
+        config=WebFetchConfig(use_jina_reader=False),
+        max_response_bytes=100,
+    )
+    monkeypatch.setattr(web_module, "PinnedDNSAsyncTransport", lambda: httpx.MockTransport(handler))
+    with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve_public):
+        result = await tool.execute(url="https://example.com/stream", max_chars=50)
+
+    assert is_tool_error_result(result)
+    data = json.loads(result)
+    assert "exceeds limit" in data["error"].lower()
+    assert chunks_yielded == 3
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_rejects_oversized_image_preflight(monkeypatch):
+    chunks_read = 0
+
+    class CountingImageStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_read
+            chunks_read += 1
+            yield b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "image/png", "content-length": "208"},
+            stream=CountingImageStream(),
+        )
+
+    tool = WebFetchTool(
+        config=WebFetchConfig(use_jina_reader=False),
+        max_response_bytes=100,
+    )
+    monkeypatch.setattr(web_module, "PinnedDNSAsyncTransport", lambda: httpx.MockTransport(handler))
+    with patch("nanobot.security.network.socket.getaddrinfo", _fake_resolve_public):
+        result = await tool.execute(url="https://example.com/huge.png")
+
+    assert is_tool_error_result(result)
+    data = json.loads(result)
+    assert "exceeds limit" in data["error"].lower() or "too large" in data["error"].lower()
+    assert chunks_read == 0
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_jina_enforces_streaming_byte_limit(monkeypatch):
+    chunks_yielded = 0
+
+    class HugeJinaStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            for _ in range(50):
+                chunks_yielded += 1
+                yield b"j" * 40
+
+    real_async_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=HugeJinaStream(),
+        )
+
+    def mock_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(web_module.httpx, "AsyncClient", mock_client)
+    tool = WebFetchTool(max_response_bytes=100)
+    result = await tool._fetch_jina(("https://example.com/page",), max_chars=50)
+
+    assert result is None
+    assert chunks_yielded == 3
+
